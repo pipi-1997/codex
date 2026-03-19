@@ -50,6 +50,14 @@ impl MarkdownStreamCollector {
         } else {
             return Vec::new();
         };
+        let source = if let Some(index) = trailing_incomplete_table_start(&source) {
+            source[..index].to_string()
+        } else {
+            source
+        };
+        if source.is_empty() {
+            return Vec::new();
+        }
         let mut rendered: Vec<Line<'static>> = Vec::new();
         markdown::append_markdown(&source, self.width, Some(self.cwd.as_path()), &mut rendered);
         let mut complete_line_count = rendered.len();
@@ -106,6 +114,56 @@ impl MarkdownStreamCollector {
     }
 }
 
+fn trailing_incomplete_table_start(source: &str) -> Option<usize> {
+    let mut lines = Vec::new();
+    let mut offset = 0usize;
+    for segment in source.split_inclusive('\n') {
+        let line = segment.strip_suffix('\n').unwrap_or(segment);
+        lines.push((offset, line));
+        offset += segment.len();
+    }
+
+    let mut table_block = Vec::new();
+    for (start, line) in lines.iter().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if looks_like_table_related_line(trimmed) {
+            table_block.push((*start, trimmed));
+            continue;
+        }
+        break;
+    }
+    table_block.reverse();
+
+    if table_block.is_empty() {
+        return None;
+    }
+    if table_block.len() == 1 {
+        return looks_like_table_header_line(table_block[0].1).then_some(table_block[0].0);
+    }
+
+    (looks_like_table_header_line(table_block[0].1)
+        && looks_like_table_separator_line(table_block[1].1))
+    .then_some(table_block[0].0)
+}
+
+fn looks_like_table_related_line(line: &str) -> bool {
+    line.contains('|') && !line.starts_with("```") && !line.starts_with("~~~")
+}
+
+fn looks_like_table_header_line(line: &str) -> bool {
+    looks_like_table_related_line(line)
+}
+
+fn looks_like_table_separator_line(line: &str) -> bool {
+    line.contains('-')
+        && line
+            .chars()
+            .all(|ch| matches!(ch, '|' | '-' | ':' | ' ' | '\t'))
+}
+
 #[cfg(test)]
 fn test_cwd() -> PathBuf {
     // These tests only need a stable absolute cwd; using temp_dir() avoids baking Unix- or
@@ -130,6 +188,19 @@ pub(crate) fn simulate_stream_markdown_for_tests(
         out.extend(collector.finalize_and_drain());
     }
     out
+}
+
+#[cfg(test)]
+fn lines_to_strings(lines: &[Line<'static>]) -> Vec<String> {
+    lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -228,6 +299,38 @@ mod tests {
         assert!(
             has_light_blue,
             "expected an ordered-list marker span with light blue fg on: {line:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_tables_wait_until_finalize_to_render() {
+        let mut collector = super::MarkdownStreamCollector::new(None, &super::test_cwd());
+        collector.push_delta("| Name | Value |\n");
+        assert!(
+            collector.commit_complete_lines().is_empty(),
+            "table header should not commit before the table shape is known"
+        );
+
+        collector.push_delta("| ---- | ----: |\n");
+        assert!(
+            collector.commit_complete_lines().is_empty(),
+            "table separator should still be buffered until the table block is complete"
+        );
+
+        collector.push_delta("| short | 7 |\n");
+        assert!(
+            collector.commit_complete_lines().is_empty(),
+            "table rows should remain buffered while the table is still open"
+        );
+
+        let out = collector.finalize_and_drain();
+        assert_eq!(
+            super::lines_to_strings(&out),
+            vec![
+                "| Name  | Value |".to_string(),
+                "| ----- | ----- |".to_string(),
+                "| short |     7 |".to_string(),
+            ]
         );
     }
 

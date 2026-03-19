@@ -11,6 +11,7 @@ use crate::wrapping::RtOptions;
 use crate::wrapping::adaptive_wrap_line;
 use codex_utils_string::normalize_markdown_hash_location_suffix;
 use dirs::home_dir;
+use pulldown_cmark::Alignment;
 use pulldown_cmark::CodeBlockKind;
 use pulldown_cmark::CowStr;
 use pulldown_cmark::Event;
@@ -27,6 +28,7 @@ use regex_lite::Regex;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::LazyLock;
+use unicode_width::UnicodeWidthStr;
 use url::Url;
 
 struct MarkdownStyles {
@@ -106,9 +108,11 @@ pub(crate) fn render_markdown_text_with_width_and_cwd(
     width: Option<usize>,
     cwd: Option<&Path>,
 ) -> Text<'static> {
+    let input = normalize_markdown_table_boundaries(input);
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
-    let parser = Parser::new_ext(input, options);
+    options.insert(Options::ENABLE_TABLES);
+    let parser = Parser::new_ext(&input, options);
     let mut w = Writer::new(parser, width, cwd);
     w.run();
     w.text
@@ -125,8 +129,203 @@ struct LinkState {
     local_target_display: Option<String>,
 }
 
+#[derive(Clone, Debug)]
+struct TableState {
+    alignments: Vec<Alignment>,
+    header: Option<Vec<String>>,
+    rows: Vec<Vec<String>>,
+    overflow_lines: Vec<String>,
+    current_row: Vec<String>,
+    current_cell: String,
+    in_head: bool,
+}
+
+impl TableState {
+    fn new(alignments: Vec<Alignment>) -> Self {
+        Self {
+            alignments,
+            header: None,
+            rows: Vec::new(),
+            overflow_lines: Vec::new(),
+            current_row: Vec::new(),
+            current_cell: String::new(),
+            in_head: false,
+        }
+    }
+
+    fn start_head(&mut self) {
+        self.in_head = true;
+    }
+
+    fn end_head(&mut self) {
+        self.in_head = false;
+    }
+
+    fn start_row(&mut self) {
+        self.current_row.clear();
+    }
+
+    fn end_row(&mut self) {
+        let row = std::mem::take(&mut self.current_row);
+        if self.in_head && self.header.is_none() {
+            self.header = Some(row);
+        } else if self.expected_columns() > 1
+            && !row.is_empty()
+            && row.len() < self.expected_columns()
+        {
+            self.overflow_lines.push(row.join(" "));
+        } else if !row.is_empty() {
+            self.rows.push(row);
+        }
+    }
+
+    fn start_cell(&mut self) {
+        self.current_cell.clear();
+    }
+
+    fn end_cell(&mut self) {
+        self.current_row.push(self.current_cell.trim().to_string());
+        self.current_cell.clear();
+    }
+
+    fn push_text(&mut self, text: &str) {
+        self.current_cell.push_str(text);
+    }
+
+    fn push_break(&mut self) {
+        if !self.current_cell.ends_with(' ') && !self.current_cell.is_empty() {
+            self.current_cell.push(' ');
+        }
+    }
+
+    fn render_lines(&self) -> Vec<String> {
+        let mut header = self.header.clone().unwrap_or_default();
+        let mut rows = self.rows.clone();
+        let column_count = self
+            .alignments
+            .len()
+            .max(header.len())
+            .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        if column_count == 0 {
+            return Vec::new();
+        }
+
+        header.resize(column_count, String::new());
+        for row in &mut rows {
+            row.resize(column_count, String::new());
+        }
+
+        let mut widths = vec![3usize; column_count];
+        for (index, cell) in header.iter().enumerate() {
+            widths[index] = widths[index].max(UnicodeWidthStr::width(cell.as_str()));
+        }
+        for row in &rows {
+            for (index, cell) in row.iter().enumerate() {
+                widths[index] = widths[index].max(UnicodeWidthStr::width(cell.as_str()));
+            }
+        }
+
+        let mut lines = Vec::new();
+        lines.push(render_table_row(&header, &widths, &self.alignments));
+        lines.push(render_table_separator(&widths));
+        for row in rows {
+            lines.push(render_table_row(&row, &widths, &self.alignments));
+        }
+        lines
+    }
+
+    fn expected_columns(&self) -> usize {
+        self.alignments
+            .len()
+            .max(self.header.as_ref().map_or(0, Vec::len))
+    }
+}
+
+fn render_table_row(cells: &[String], widths: &[usize], alignments: &[Alignment]) -> String {
+    let mut line = String::from("|");
+    for (index, cell) in cells.iter().enumerate() {
+        let width = widths[index];
+        let alignment = alignments.get(index).copied().unwrap_or(Alignment::None);
+        let cell_width = UnicodeWidthStr::width(cell.as_str());
+        let padding = width.saturating_sub(cell_width);
+        let (left_pad, right_pad) = match alignment {
+            Alignment::Right => (padding, 0),
+            Alignment::Center => (padding / 2, padding - padding / 2),
+            Alignment::Left | Alignment::None => (0, padding),
+        };
+        line.push(' ');
+        line.push_str(&" ".repeat(left_pad));
+        line.push_str(cell);
+        line.push_str(&" ".repeat(right_pad));
+        line.push_str(" |");
+    }
+    line
+}
+
+fn render_table_separator(widths: &[usize]) -> String {
+    let mut line = String::from("|");
+    for width in widths {
+        line.push(' ');
+        line.push_str(&"-".repeat((*width).max(3)));
+        line.push_str(" |");
+    }
+    line
+}
+
 fn should_render_link_destination(dest_url: &str) -> bool {
     !is_local_path_like_link(dest_url)
+}
+
+fn normalize_markdown_table_boundaries(input: &str) -> String {
+    let lines: Vec<&str> = input.split_inclusive('\n').collect();
+    if lines.len() < 2 {
+        return input.to_string();
+    }
+
+    let mut output = String::new();
+    let mut index = 0usize;
+    while index < lines.len() {
+        if index + 1 < lines.len()
+            && looks_like_table_header_line(lines[index].trim_end_matches('\n').trim())
+            && looks_like_table_separator_line(lines[index + 1].trim_end_matches('\n').trim())
+        {
+            output.push_str(lines[index]);
+            output.push_str(lines[index + 1]);
+            index += 2;
+
+            while index < lines.len()
+                && looks_like_table_related_line(lines[index].trim_end_matches('\n').trim())
+            {
+                output.push_str(lines[index]);
+                index += 1;
+            }
+
+            if index < lines.len() && !lines[index].trim().is_empty() {
+                output.push('\n');
+            }
+            continue;
+        }
+
+        output.push_str(lines[index]);
+        index += 1;
+    }
+
+    output
+}
+
+fn looks_like_table_related_line(line: &str) -> bool {
+    line.contains('|') && !line.starts_with("```") && !line.starts_with("~~~")
+}
+
+fn looks_like_table_header_line(line: &str) -> bool {
+    looks_like_table_related_line(line)
+}
+
+fn looks_like_table_separator_line(line: &str) -> bool {
+    line.contains('-')
+        && line
+            .chars()
+            .all(|ch| matches!(ch, '|' | '-' | ':' | ' ' | '\t'))
 }
 
 static COLON_LOCATION_SUFFIX_RE: LazyLock<Regex> =
@@ -155,6 +354,7 @@ where
     indent_stack: Vec<IndentContext>,
     list_indices: Vec<Option<u64>>,
     link: Option<LinkState>,
+    table_state: Option<TableState>,
     needs_newline: bool,
     pending_marker_line: bool,
     in_paragraph: bool,
@@ -185,6 +385,7 @@ where
             indent_stack: Vec::new(),
             list_indices: Vec::new(),
             link: None,
+            table_state: None,
             needs_newline: false,
             pending_marker_line: false,
             in_paragraph: false,
@@ -269,16 +470,16 @@ where
             }
             Tag::List(start) => self.start_list(start),
             Tag::Item => self.start_item(),
+            Tag::Table(alignments) => self.start_table(alignments),
+            Tag::TableHead => self.start_table_head(),
+            Tag::TableRow => self.start_table_row(),
+            Tag::TableCell => self.start_table_cell(),
             Tag::Emphasis => self.push_inline_style(self.styles.emphasis),
             Tag::Strong => self.push_inline_style(self.styles.strong),
             Tag::Strikethrough => self.push_inline_style(self.styles.strikethrough),
             Tag::Link { dest_url, .. } => self.push_link(dest_url.to_string()),
             Tag::HtmlBlock
             | Tag::FootnoteDefinition(_)
-            | Tag::Table(_)
-            | Tag::TableHead
-            | Tag::TableRow
-            | Tag::TableCell
             | Tag::Image { .. }
             | Tag::MetadataBlock(_) => {}
         }
@@ -291,6 +492,10 @@ where
             TagEnd::BlockQuote => self.end_blockquote(),
             TagEnd::CodeBlock => self.end_codeblock(),
             TagEnd::List(_) => self.end_list(),
+            TagEnd::Table => self.end_table(),
+            TagEnd::TableHead => self.end_table_head(),
+            TagEnd::TableRow => self.end_table_row(),
+            TagEnd::TableCell => self.end_table_cell(),
             TagEnd::Item => {
                 self.indent_stack.pop();
                 self.pending_marker_line = false;
@@ -299,10 +504,6 @@ where
             TagEnd::Link => self.pop_link(),
             TagEnd::HtmlBlock
             | TagEnd::FootnoteDefinition
-            | TagEnd::Table
-            | TagEnd::TableHead
-            | TagEnd::TableRow
-            | TagEnd::TableCell
             | TagEnd::Image
             | TagEnd::MetadataBlock(_) => {}
         }
@@ -368,6 +569,10 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if let Some(table) = self.table_state.as_mut() {
+            table.push_text(text.as_ref());
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         if self.pending_marker_line {
             self.push_line(Line::default());
@@ -421,6 +626,10 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if let Some(table) = self.table_state.as_mut() {
+            table.push_text(code.as_ref());
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         if self.pending_marker_line {
             self.push_line(Line::default());
@@ -432,6 +641,13 @@ where
 
     fn html(&mut self, html: CowStr<'a>, inline: bool) {
         if self.suppressing_local_link_label() {
+            return;
+        }
+        if let Some(table) = self.table_state.as_mut() {
+            table.push_text(html.as_ref());
+            if !inline {
+                table.push_break();
+            }
             return;
         }
         self.line_ends_with_local_link_target = false;
@@ -454,12 +670,20 @@ where
         if self.suppressing_local_link_label() {
             return;
         }
+        if let Some(table) = self.table_state.as_mut() {
+            table.push_break();
+            return;
+        }
         self.line_ends_with_local_link_target = false;
         self.push_line(Line::default());
     }
 
     fn soft_break(&mut self) {
         if self.suppressing_local_link_label() {
+            return;
+        }
+        if let Some(table) = self.table_state.as_mut() {
+            table.push_break();
             return;
         }
         if self.line_ends_with_local_link_target {
@@ -550,6 +774,66 @@ where
         self.needs_newline = true;
     }
 
+    fn start_table(&mut self, alignments: Vec<Alignment>) {
+        self.flush_current_line();
+        if self.needs_newline {
+            self.push_blank_line();
+            self.needs_newline = false;
+        }
+        self.table_state = Some(TableState::new(alignments));
+    }
+
+    fn end_table(&mut self) {
+        if let Some(table) = self.table_state.take() {
+            for line in table.render_lines() {
+                self.push_preformatted_line(Line::from(line));
+            }
+            for line in table.overflow_lines {
+                self.push_line(Line::from(line));
+                self.flush_current_line();
+            }
+            self.needs_newline = true;
+        }
+    }
+
+    fn start_table_head(&mut self) {
+        if let Some(table) = self.table_state.as_mut() {
+            table.start_head();
+            table.start_row();
+        }
+    }
+
+    fn end_table_head(&mut self) {
+        if let Some(table) = self.table_state.as_mut() {
+            table.end_row();
+            table.end_head();
+        }
+    }
+
+    fn start_table_row(&mut self) {
+        if let Some(table) = self.table_state.as_mut() {
+            table.start_row();
+        }
+    }
+
+    fn end_table_row(&mut self) {
+        if let Some(table) = self.table_state.as_mut() {
+            table.end_row();
+        }
+    }
+
+    fn start_table_cell(&mut self) {
+        if let Some(table) = self.table_state.as_mut() {
+            table.start_cell();
+        }
+    }
+
+    fn end_table_cell(&mut self) {
+        if let Some(table) = self.table_state.as_mut() {
+            table.end_cell();
+        }
+    }
+
     fn end_codeblock(&mut self) {
         // If we buffered code for a known language, syntax-highlight it now.
         if let Some(lang) = self.code_block_lang.take() {
@@ -595,6 +879,16 @@ where
 
     fn pop_link(&mut self) {
         if let Some(link) = self.link.take() {
+            if let Some(table) = self.table_state.as_mut() {
+                if link.show_destination {
+                    table.push_text(" (");
+                    table.push_text(&link.destination);
+                    table.push_text(")");
+                } else if let Some(local_target_display) = link.local_target_display {
+                    table.push_text(&local_target_display);
+                }
+                return;
+            }
             if link.show_destination {
                 self.push_span(" (".into());
                 self.push_span(Span::styled(link.destination, self.styles.link));
@@ -653,15 +947,7 @@ where
 
     fn push_line(&mut self, line: Line<'static>) {
         self.flush_current_line();
-        let blockquote_active = self
-            .indent_stack
-            .iter()
-            .any(|ctx| ctx.prefix.iter().any(|s| s.content.contains('>')));
-        let style = if blockquote_active {
-            self.styles.blockquote
-        } else {
-            line.style
-        };
+        let style = self.resolve_line_style(line.style);
         let was_pending = self.pending_marker_line;
 
         self.current_initial_indent = self.prefix_spans(was_pending);
@@ -672,6 +958,21 @@ where
         self.line_ends_with_local_link_target = false;
 
         self.pending_marker_line = false;
+    }
+
+    fn push_preformatted_line(&mut self, line: Line<'static>) {
+        self.flush_current_line();
+        let style = self.resolve_line_style(line.style);
+        let was_pending = self.pending_marker_line;
+
+        self.current_initial_indent = self.prefix_spans(was_pending);
+        self.current_subsequent_indent = self.prefix_spans(/*pending_marker_line*/ false);
+        self.current_line_style = style;
+        self.current_line_content = Some(line);
+        self.current_line_in_code_block = true;
+        self.line_ends_with_local_link_target = false;
+        self.pending_marker_line = false;
+        self.flush_current_line();
     }
 
     fn push_span(&mut self, span: Span<'static>) {
@@ -689,6 +990,18 @@ where
         } else {
             self.push_line(Line::default());
             self.flush_current_line();
+        }
+    }
+
+    fn resolve_line_style(&self, line_style: Style) -> Style {
+        let blockquote_active = self
+            .indent_stack
+            .iter()
+            .any(|ctx| ctx.prefix.iter().any(|s| s.content.contains('>')));
+        if blockquote_active {
+            self.styles.blockquote
+        } else {
+            line_style
         }
     }
 

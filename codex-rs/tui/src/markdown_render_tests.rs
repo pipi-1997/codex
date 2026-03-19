@@ -788,6 +788,32 @@ fn url_link_shows_destination() {
 }
 
 #[test]
+fn table_renders_as_readable_terminal_table() {
+    let md = "| Name | Center | Count |\n|:-----|:------:|------:|\n| short | mid | 7 |\n| much longer | value | 42 |\n";
+    let text = render_markdown_text(md);
+    let rendered = text
+        .lines
+        .iter()
+        .map(|line| {
+            line.spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>();
+
+    assert_eq!(
+        rendered,
+        vec![
+            "| Name        | Center | Count |",
+            "| ----------- | ------ | ----- |",
+            "| short       |  mid   |     7 |",
+            "| much longer | value  |    42 |",
+        ]
+    );
+}
+
+#[test]
 fn markdown_render_file_link_snapshot() {
     let text = render_markdown_text_for_cwd(
         "See [markdown_render.rs:74](/Users/example/code/codex/codex-rs/tui/src/markdown_render.rs:74).",
