@@ -1,13 +1,6 @@
-filegroup(
+load("//:defs.bzl", "codex_rust_crate")
+
+codex_rust_crate(
     name = "auth",
-    srcs = glob(
-        include = ["**"],
-        exclude = [
-            "**/* *",
-            "BUILD.bazel",
-            "Cargo.toml",
-        ],
-        allow_empty = True,
-    ),
-    visibility = ["//visibility:public"],
+    crate_name = "codex_auth",
 )
