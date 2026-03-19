@@ -1,1 +1,13 @@
-
+filegroup(
+    name = "auth",
+    srcs = glob(
+        include = ["**"],
+        exclude = [
+            "**/* *",
+            "BUILD.bazel",
+            "Cargo.toml",
+        ],
+        allow_empty = True,
+    ),
+    visibility = ["//visibility:public"],
+)
